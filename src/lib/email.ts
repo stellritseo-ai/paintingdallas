@@ -28,6 +28,25 @@ export interface FormLeadPayload {
   pageUrl?: string;
 }
 
+export interface LeadSecurityMetadata {
+  ip?: string;
+  country?: string | null;
+  verified?: boolean;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeHeaderValue(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
 export function isZohoConfigured(): boolean {
   return Boolean(
     (process.env.ZOHO_USER || 'eva@stellrit.com') &&
@@ -56,24 +75,57 @@ export function getZohoTransporter() {
   });
 }
 
-export async function sendLeadNotification(payload: FormLeadPayload) {
-  const clientName = payload.fullName || payload.name || 'Commercial Client';
-  const clientEmail = payload.email?.trim() || '';
-  const clientPhone = payload.phone?.trim() || 'Not provided';
-  const clientCompany = payload.companyName || payload.company || 'Not specified';
-  const propertyType = payload.propertyType || payload.facilityType || 'Commercial Property';
-  const sqFt = payload.squareFootage || payload.estimatedSqFt || 'Not specified';
-  const service = payload.service || payload.serviceNeeded || payload.projectScope || 'Commercial Painting';
-  const timeline = payload.timeframe || payload.targetTimeline || payload.projectTimeline || 'Flexible / As soon as possible';
-  const address = payload.address || payload.projectAddress || 'Dallas-Fort Worth Metro';
-  const contactMethod = payload.preferredContactMethod || 'Phone or Email';
-  const message =
+export async function sendLeadNotification(
+  payload: FormLeadPayload,
+  meta?: LeadSecurityMetadata
+) {
+  const clientNameRaw = (payload.fullName || payload.name || 'Commercial Client').trim();
+  const clientEmailRaw = sanitizeHeaderValue(payload.email || '');
+  const clientPhoneRaw = (payload.phone || '').trim() || 'Not provided';
+  const clientCompanyRaw = (payload.companyName || payload.company || 'Not specified').trim();
+  const propertyTypeRaw = (payload.propertyType || payload.facilityType || 'Commercial Property').trim();
+  const sqFtRaw = (payload.squareFootage || payload.estimatedSqFt || 'Not specified').trim();
+  const serviceRaw = (
+    payload.service ||
+    payload.serviceNeeded ||
+    payload.projectScope ||
+    'Commercial Painting'
+  ).trim();
+  const timelineRaw = (
+    payload.timeframe ||
+    payload.targetTimeline ||
+    payload.projectTimeline ||
+    'Flexible / As soon as possible'
+  ).trim();
+  const addressRaw = (payload.address || payload.projectAddress || 'Dallas-Fort Worth Metro').trim();
+  const contactMethodRaw = (payload.preferredContactMethod || 'Phone or Email').trim();
+  const messageRaw = (
     payload.message ||
     payload.comments ||
     payload.notes ||
     payload.projectDescription ||
-    'No additional project notes provided.';
-  const source = payload.source || 'Website Lead Form';
+    'No additional project notes provided.'
+  ).trim();
+  const sourceRaw = (payload.source || 'Website Lead Form').trim();
+
+  // Escaped values for safe HTML email rendering
+  const clientName = escapeHtml(clientNameRaw);
+  const clientEmail = escapeHtml(clientEmailRaw);
+  const clientPhone = escapeHtml(clientPhoneRaw);
+  const clientPhoneHref = encodeURIComponent(clientPhoneRaw.replace(/[^\d+]/g, ''));
+  const clientCompany = escapeHtml(clientCompanyRaw);
+  const propertyType = escapeHtml(propertyTypeRaw);
+  const sqFt = escapeHtml(sqFtRaw);
+  const service = escapeHtml(serviceRaw);
+  const timeline = escapeHtml(timelineRaw);
+  const address = escapeHtml(addressRaw);
+  const contactMethod = escapeHtml(contactMethodRaw);
+  const message = escapeHtml(messageRaw);
+  const source = escapeHtml(sourceRaw);
+
+  const metaCountry = escapeHtml(meta?.country || 'Unknown');
+  const metaIp = escapeHtml(meta?.ip || 'Unknown');
+  const verifiedBadge = meta?.verified ? 'Human Verified' : 'Unverified';
 
   const submissionDate = new Date().toLocaleString('en-US', {
     timeZone: 'America/Chicago',
@@ -121,7 +173,7 @@ export async function sendLeadNotification(payload: FormLeadPayload) {
     <div class="header">
       <span class="header-badge">NEW INCOMING INQUIRY</span>
       <h1>Painting Dallas Commercial Estimate</h1>
-      <p>Submitted on ${submissionDate} (Dallas Time)</p>
+      <p>Submitted on ${escapeHtml(submissionDate)} (Dallas Time)</p>
     </div>
     
     <div class="content">
@@ -140,11 +192,11 @@ export async function sendLeadNotification(payload: FormLeadPayload) {
         </tr>
         <tr>
           <td class="label">Phone Number</td>
-          <td class="value"><a href="tel:${clientPhone}" style="color: #062F57; font-weight: bold; text-decoration: none;">${clientPhone}</a></td>
+          <td class="value"><a href="tel:${clientPhoneHref}" style="color: #062F57; font-weight: bold; text-decoration: none;">${clientPhone}</a></td>
         </tr>
         <tr>
           <td class="label">Email Address</td>
-          <td class="value">${clientEmail ? `<a href="mailto:${clientEmail}" style="color: #062F57; text-decoration: underline;">${clientEmail}</a>` : 'Not provided'}</td>
+          <td class="value">${clientEmail ? `<a href="mailto:${encodeURIComponent(clientEmailRaw)}" style="color: #062F57; text-decoration: underline;">${clientEmail}</a>` : 'Not provided'}</td>
         </tr>
         <tr>
           <td class="label">Property / Facility Type</td>
@@ -173,19 +225,19 @@ export async function sendLeadNotification(payload: FormLeadPayload) {
       </table>
 
       <div class="message-box">
-        <div class="message-box-title">Project Scope & Client Notes</div>
+        <div class="message-box-title">Project Scope &amp; Client Notes</div>
         <p class="message-text">${message}</p>
       </div>
 
       <div class="action-bar">
-        ${clientPhone !== 'Not provided' ? `<a href="tel:${clientPhone}" class="btn">📞 Call ${clientPhone}</a>` : ''}
-        ${clientEmail ? `<a href="mailto:${clientEmail}?subject=Regarding%20Your%20Painting%20Dallas%20Estimate%20Request" class="btn btn-secondary">✉️ Reply to ${clientEmail}</a>` : ''}
+        ${clientPhoneRaw !== 'Not provided' ? `<a href="tel:${clientPhoneHref}" class="btn">Call ${clientPhone}</a>` : ''}
+        ${clientEmail ? `<a href="mailto:${encodeURIComponent(clientEmailRaw)}?subject=Regarding%20Your%20Painting%20Dallas%20Estimate%20Request" class="btn btn-secondary">Reply to ${clientEmail}</a>` : ''}
       </div>
     </div>
 
     <div class="footer">
       Painting Dallas • 3017 Grand Ave, Dallas, TX 75215 • (469) 360-5805<br>
-      Notification sent automatically from paintingdallas.com lead ingestion system.
+      Security: ${verifiedBadge} • Country: ${metaCountry} • IP: ${metaIp}
     </div>
   </div>
 </body>
@@ -196,24 +248,25 @@ export async function sendLeadNotification(payload: FormLeadPayload) {
 NEW COMMERCIAL ESTIMATE REQUEST - PAINTING DALLAS
 ==================================================
 Date: ${submissionDate}
-Source: ${source}
+Source: ${sourceRaw}
+Security: ${verifiedBadge} | Country: ${meta?.country || 'Unknown'} | IP: ${meta?.ip || 'Unknown'}
 
 CLIENT DETAILS:
-- Full Name: ${clientName}
-- Company: ${clientCompany}
-- Phone: ${clientPhone}
-- Email: ${clientEmail || 'Not provided'}
-- Preferred Contact: ${contactMethod}
+- Full Name: ${clientNameRaw}
+- Company: ${clientCompanyRaw}
+- Phone: ${clientPhoneRaw}
+- Email: ${clientEmailRaw || 'Not provided'}
+- Preferred Contact: ${contactMethodRaw}
 
 PROJECT SPECIFICATIONS:
-- Property Type: ${propertyType}
-- Service Requested: ${service}
-- Estimated Sq Ft: ${sqFt}
-- Timeline: ${timeline}
-- Location / Address: ${address}
+- Property Type: ${propertyTypeRaw}
+- Service Requested: ${serviceRaw}
+- Estimated Sq Ft: ${sqFtRaw}
+- Timeline: ${timelineRaw}
+- Location / Address: ${addressRaw}
 
 PROJECT SCOPE & NOTES:
-${message}
+${messageRaw}
 
 ==================================================
 Painting Dallas Commercial Painting & Restoration
@@ -221,20 +274,24 @@ Painting Dallas Commercial Painting & Restoration
 Phone: (469) 360-5805 | Web: paintingdallas.com
 `;
 
+  const safeSubject = sanitizeHeaderValue(
+    `New Commercial Lead: ${clientNameRaw} - ${serviceRaw} (${propertyTypeRaw})`
+  ).slice(0, 180);
+
   // 1. Send Admin Notification Email
   const adminMailOptions: SendMailOptions = {
-    from: `"${fromName}" <${fromEmail}>`,
+    from: `"${sanitizeHeaderValue(fromName)}" <${fromEmail}>`,
     to: toEmail,
-    replyTo: clientEmail && clientEmail.includes('@') ? clientEmail : fromEmail,
-    subject: `🔔 New Commercial Lead: ${clientName} - ${service} (${propertyType})`,
+    replyTo: clientEmailRaw && clientEmailRaw.includes('@') ? clientEmailRaw : fromEmail,
+    subject: safeSubject,
     text: textContent,
     html: htmlContent,
   };
 
   const info = await transporter.sendMail(adminMailOptions);
 
-  // 2. Optional: Send Client Confirmation Receipt if email was provided
-  if (clientEmail && clientEmail.includes('@')) {
+  // 2. Send Client Confirmation Receipt if verified email was provided
+  if (clientEmailRaw && clientEmailRaw.includes('@')) {
     try {
       const clientReceiptHtml = `
 <!DOCTYPE html>
@@ -257,7 +314,7 @@ Phone: (469) 360-5805 | Web: paintingdallas.com
 
       <p style="margin-top: 20px;">Best regards,<br>
       <strong>Commercial Estimating Department</strong><br>
-      Painting Dallas Commercial Painting & Restoration<br>
+      Painting Dallas Commercial Painting &amp; Restoration<br>
       3017 Grand Ave, Dallas, TX 75215</p>
     </div>
   </div>
@@ -266,9 +323,9 @@ Phone: (469) 360-5805 | Web: paintingdallas.com
       `;
 
       await transporter.sendMail({
-        from: `"${fromName}" <${fromEmail}>`,
-        to: clientEmail,
-        subject: `We Received Your Commercial Painting Estimate Request | Painting Dallas`,
+        from: `"${sanitizeHeaderValue(fromName)}" <${fromEmail}>`,
+        to: clientEmailRaw,
+        subject: 'We Received Your Commercial Painting Estimate Request | Painting Dallas',
         html: clientReceiptHtml,
       });
     } catch (clientErr) {

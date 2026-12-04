@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ArrowRight,
 } from 'lucide-react';
+import { FormBotGuard, useFormBotGuard } from '@/components/FormBotGuard';
 
 const TinySparkleIcon = () => (
   <svg className="w-3.5 h-3.5 text-[#EF3340] fill-[#EF3340] shrink-0" viewBox="0 0 24 24">
@@ -24,6 +25,7 @@ export const Contact: React.FC = () => {
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const botGuard = useFormBotGuard();
 
   const [formData, setFormData] = useState({
     name: '',
@@ -37,6 +39,12 @@ export const Contact: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const guardError = botGuard.validateBeforeSubmit(isEs);
+    if (guardError) {
+      setErrorMessage(guardError);
+      return;
+    }
+
     setSubmitting(true);
     setErrorMessage(null);
 
@@ -53,11 +61,15 @@ export const Contact: React.FC = () => {
           propertyType: formData.propertyType,
           timeframe: formData.timeframe,
           message: formData.message,
+          ...botGuard.getGuardPayload(),
         }),
       });
 
       const data = await response.json();
       if (!response.ok || !data.success) {
+        if (response.status === 400) {
+          void botGuard.refreshChallenge();
+        }
         throw new Error(data.error || 'Failed to submit estimate request.');
       }
 
@@ -179,7 +191,10 @@ export const Contact: React.FC = () => {
                 </p>
                 <button
                   type="button"
-                  onClick={() => setSubmitted(false)}
+                  onClick={() => {
+                    setSubmitted(false);
+                    void botGuard.refreshChallenge();
+                  }}
                   className="mt-6 px-6 py-2.5 rounded-xl bg-[#062F57] text-white text-xs font-bold uppercase tracking-wider hover:bg-[#0B477D] transition-colors cursor-pointer"
                 >
                   {isEs ? 'Enviar Otra Solicitud' : 'Submit Another Request'}
@@ -188,7 +203,7 @@ export const Contact: React.FC = () => {
             ) : (
               <form onSubmit={handleSubmit} className="space-y-5 text-left">
                 {errorMessage && (
-                  <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-700">
+                  <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-700">
                     {errorMessage}
                   </div>
                 )}
@@ -314,6 +329,8 @@ export const Contact: React.FC = () => {
                     />
                   </div>
                 </div>
+
+                <FormBotGuard guard={botGuard} isEs={isEs} />
 
                 <button
                   type="submit"

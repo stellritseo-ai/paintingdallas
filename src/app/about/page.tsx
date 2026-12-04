@@ -9,6 +9,7 @@ import { EstimateModal } from '@/components/EstimateModal';
 import { ServiceDetailModal } from '@/components/ServiceDetailModal';
 import { ProjectDetailModal } from '@/components/ProjectDetailModal';
 import { MobileStickyBar } from '@/components/MobileStickyBar';
+import { FormBotGuard, useFormBotGuard } from '@/components/FormBotGuard';
 import { useLanguage } from '@/context/LanguageContext';
 import {
   Phone,
@@ -46,6 +47,7 @@ export default function AboutPage() {
   const [formSubmitted, setFormSubmitted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const botGuard = useFormBotGuard();
   const [formData, setFormData] = useState({
     name: '',
     email: '',
@@ -63,6 +65,12 @@ export default function AboutPage() {
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const guardError = botGuard.validateBeforeSubmit(isEs);
+    if (guardError) {
+      setErrorMessage(guardError);
+      return;
+    }
+
     setIsSubmitting(true);
     setErrorMessage(null);
 
@@ -77,11 +85,15 @@ export default function AboutPage() {
           phone: formData.phone,
           propertyType: formData.projectType,
           message: formData.details,
+          ...botGuard.getGuardPayload(),
         }),
       });
 
       const data = await response.json();
       if (!response.ok || !data.success) {
+        if (response.status === 400) {
+          void botGuard.refreshChallenge();
+        }
         throw new Error(data.error || 'Failed to submit consultation request.');
       }
 
@@ -1137,6 +1149,7 @@ export default function AboutPage() {
                         projectType: 'Commercial Office Building',
                         details: '',
                       });
+                      void botGuard.refreshChallenge();
                     }}
                     className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#062F57] text-white text-xs font-black uppercase tracking-wider hover:bg-[#0B477D] transition-colors cursor-pointer"
                   >
@@ -1146,7 +1159,7 @@ export default function AboutPage() {
               ) : (
                 <form onSubmit={handleFormSubmit} className="space-y-4">
                   {errorMessage && (
-                    <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-700">
+                    <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-700">
                       {errorMessage}
                     </div>
                   )}
@@ -1273,6 +1286,8 @@ export default function AboutPage() {
                       className="w-full px-4 py-3 rounded-xl border border-slate-300 text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#062F57] focus:border-transparent text-sm transition-all resize-none"
                     />
                   </div>
+
+                  <FormBotGuard guard={botGuard} isEs={isEs} />
 
                   {/* Submit Button */}
                   <div className="pt-2">

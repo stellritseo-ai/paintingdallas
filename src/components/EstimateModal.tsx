@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import { useLanguage } from '@/context/LanguageContext';
 import { X, ArrowUpRight, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { FormBotGuard, useFormBotGuard } from '@/components/FormBotGuard';
 
 export const EstimateModal: React.FC = () => {
   const { isEstimateOpen, closeEstimateModal, t, language } = useLanguage();
@@ -20,11 +21,18 @@ export const EstimateModal: React.FC = () => {
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const botGuard = useFormBotGuard(isEstimateOpen);
 
   if (!isEstimateOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const guardError = botGuard.validateBeforeSubmit(language === 'es');
+    if (guardError) {
+      setErrorMessage(guardError);
+      return;
+    }
+
     setSubmitting(true);
     setErrorMessage(null);
 
@@ -41,11 +49,15 @@ export const EstimateModal: React.FC = () => {
           propertyType: formData.projectType,
           address: formData.address,
           message: formData.details,
+          ...botGuard.getGuardPayload(),
         }),
       });
 
       const data = await response.json();
       if (!response.ok || !data.success) {
+        if (response.status === 400) {
+          void botGuard.refreshChallenge();
+        }
         throw new Error(data.error || 'Failed to submit estimate request.');
       }
 
@@ -138,7 +150,7 @@ export const EstimateModal: React.FC = () => {
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
               {errorMessage && (
-                <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-700">
+                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-700">
                   {errorMessage}
                 </div>
               )}
@@ -252,6 +264,8 @@ export const EstimateModal: React.FC = () => {
                   placeholder={t.contact.fields.detailsPlaceholder}
                 />
               </div>
+
+              <FormBotGuard guard={botGuard} isEs={language === 'es'} compact />
 
               <button
                 type="submit"

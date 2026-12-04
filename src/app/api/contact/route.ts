@@ -1,29 +1,133 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { sendLeadNotification, FormLeadPayload } from '@/lib/email';
+import { sendLeadNotification } from '@/lib/email';
+import {
+  checkRateLimit,
+  type ContactSubmissionBody,
+  validateContactSubmission,
+  verifyFormChallenge,
+} from '@/lib/anti-bot';
+import {
+  getClientIp,
+  getRequestCountry,
+  isBlockedBotUserAgent,
+  isBlockedCountry,
+  isValidSameOriginRequest,
+} from '@/lib/security-config';
+
+const SILENT_SUCCESS_RESPONSE = {
+  success: true,
+  message: 'Your estimate request has been submitted successfully. We will follow up shortly!',
+};
 
 export async function POST(request: NextRequest) {
   try {
-    const body: FormLeadPayload & { botField?: string } = await request.json();
-
-    // Honeypot spam protection: if botField is filled, silently ignore
-    if (body.botField && body.botField.trim() !== '') {
-      return NextResponse.json({ success: true, message: 'Submission received' }, { status: 200 });
+    // 1. Defense-in-depth Geo-Blocking (China CN, Singapore SG)
+    const country = getRequestCountry(request.headers);
+    if (isBlockedCountry(country)) {
+      return NextResponse.json(
+        { success: false, error: 'Access denied from your region.' },
+        { status: 403 }
+      );
     }
 
-    // Basic validation: ensure at least a name and either phone or email is present
-    const name = body.fullName || body.name;
-    const phone = body.phone;
-    const email = body.email;
-
-    if (!name && !phone && !email) {
+    // 2. Defense-in-depth Bot User-Agent & Same-Origin Verification
+    const userAgent = request.headers.get('user-agent') || '';
+    if (isBlockedBotUserAgent(userAgent, true) || !isValidSameOriginRequest(request.headers)) {
       return NextResponse.json(
-        { success: false, error: 'Please provide your name and contact information.' },
+        { success: false, error: 'Automated or unauthorized requests are not permitted.' },
+        { status: 403 }
+      );
+    }
+
+    // 3. Enforce JSON Content-Type and reasonable body size (< 24 KB)
+    const contentType = request.headers.get('content-type') || '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid request format.' },
+        { status: 415 }
+      );
+    }
+
+    const rawText = await request.text();
+    if (rawText.length > 24_576) {
+      return NextResponse.json(
+        { success: false, error: 'Request payload is too large.' },
+        { status: 413 }
+      );
+    }
+
+    let body: ContactSubmissionBody;
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      return NextResponse.json(
+        { success: false, error: 'Malformed JSON request.' },
         { status: 400 }
       );
     }
 
-    // Send email notification via Zoho SMTP
-    const info = await sendLeadNotification(body);
+    // 4. Honeypot & Content/Spam Validation
+    const validation = validateContactSubmission(body);
+    if (!validation.ok) {
+      if (validation.silentDrop) {
+        console.warn('[anti-bot] Silently dropped suspected bot/spam submission', {
+          country,
+          source: body.source,
+        });
+        return NextResponse.json(SILENT_SUCCESS_RESPONSE, { status: 200 });
+      }
+      return NextResponse.json(
+        { success: false, error: validation.error || 'Please check your form entries.' },
+        { status: 400 }
+      );
+    }
+
+    // 5. Verify HMAC-signed Form Token, Minimum Elapsed Time, Replay Protection & SHA-256 PoW
+    const challengeResult = verifyFormChallenge(body.formToken, body.powSolution, userAgent);
+    if (!challengeResult.valid) {
+      if (challengeResult.silentDrop) {
+        console.warn('[anti-bot] Silently dropped too-fast submission', {
+          country,
+          source: body.source,
+        });
+        return NextResponse.json(SILENT_SUCCESS_RESPONSE, { status: 200 });
+      }
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            challengeResult.reason ||
+            'Please complete the human verification check and try again.',
+        },
+        { status: 400 }
+      );
+    }
+
+    // 6. Rate Limiting (per IP and per Email)
+    const clientIp = getClientIp(request.headers);
+    const rateLimit = checkRateLimit(clientIp, body.email || '');
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'Too many requests submitted recently. Please wait a few minutes or call us directly at (469) 360-5805.',
+        },
+        {
+          status: 429,
+          headers: rateLimit.retryAfterSec
+            ? { 'Retry-After': String(rateLimit.retryAfterSec) }
+            : undefined,
+        }
+      );
+    }
+
+    // 7. Send verified lead notification via Zoho SMTP
+    const info = await sendLeadNotification(body, {
+      ip: clientIp,
+      country,
+      verified: true,
+    });
 
     return NextResponse.json(
       {
@@ -33,12 +137,13 @@ export async function POST(request: NextRequest) {
       },
       { status: 200 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Error handling contact form submission:', error);
     return NextResponse.json(
       {
         success: false,
-        error: error?.message || 'Failed to send estimate request. Please call us directly at (469) 360-5805.',
+        error:
+          'Failed to send estimate request. Please call us directly at (469) 360-5805.',
       },
       { status: 500 }
     );

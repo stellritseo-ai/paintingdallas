@@ -8,6 +8,7 @@ import { EstimateModal } from '@/components/EstimateModal';
 import { ServiceDetailModal } from '@/components/ServiceDetailModal';
 import { ProjectDetailModal } from '@/components/ProjectDetailModal';
 import { MobileStickyBar } from '@/components/MobileStickyBar';
+import { FormBotGuard, useFormBotGuard } from '@/components/FormBotGuard';
 import { useLanguage } from '@/context/LanguageContext';
 import {
   Star,
@@ -96,9 +97,16 @@ export default function FreeEstimatePage() {
   };
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const botGuard = useFormBotGuard();
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const guardError = botGuard.validateBeforeSubmit(isEs);
+    if (guardError) {
+      setErrorMessage(guardError);
+      return;
+    }
+
     setIsSubmitting(true);
     setErrorMessage(null);
 
@@ -119,11 +127,15 @@ export default function FreeEstimatePage() {
           squareFootage: formData.projectSize,
           projectTimeline: formData.projectTimeline,
           message: `${formData.projectDetails ? `Scope: ${formData.projectDetails}\n` : ''}Schedule On-site: ${formData.scheduleOnSite}\nReferral: ${formData.referralSource}${selectedFiles.length > 0 ? `\nAttached Files: ${selectedFiles.join(', ')}` : ''}`,
+          ...botGuard.getGuardPayload(),
         }),
       });
 
       const data = await response.json();
       if (!response.ok || !data.success) {
+        if (response.status === 400) {
+          void botGuard.refreshChallenge();
+        }
         throw new Error(data.error || 'Failed to submit estimate request.');
       }
 
@@ -638,6 +650,7 @@ export default function FreeEstimatePage() {
                         setFormSubmitted(false);
                         setActiveStep(1);
                         setSelectedFiles([]);
+                        void botGuard.refreshChallenge();
                       }}
                       className="text-xs font-bold text-slate-600 hover:text-slate-900 underline underline-offset-4 cursor-pointer"
                     >
@@ -648,7 +661,7 @@ export default function FreeEstimatePage() {
               ) : (
                 <form onSubmit={handleFormSubmit} className="space-y-10">
                   {errorMessage && (
-                    <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-700">
+                    <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-700">
                       {errorMessage}
                     </div>
                   )}
@@ -1008,6 +1021,8 @@ export default function FreeEstimatePage() {
                       </div>
                     </div>
                   </div>
+
+                  <FormBotGuard guard={botGuard} isEs={isEs} />
 
                   {/* Submit Button & Reassurance */}
                   <div className="pt-4 border-t border-slate-100">
