@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   getRequestCountry,
+  isAllowedSearchBot,
   isBlockedBotUserAgent,
   isBlockedCountry,
   isValidSameOriginRequest,
@@ -23,7 +24,7 @@ const BLOCKED_GEO_HTML = `<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>Access Not Available in Your Region</h1>
-    <p>Painting Dallas serves commercial properties exclusively in the Dallas–Fort Worth, Texas metroplex. Access from your region is currently restricted.</p>
+    <p>Painting Dallas serves commercial properties exclusively in the Dallas–Fort Worth, Texas metroplex. Access from your country is currently restricted.</p>
   </div>
 </body>
 </html>`;
@@ -31,29 +32,9 @@ const BLOCKED_GEO_HTML = `<!DOCTYPE html>
 export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const isApiRoute = pathname.startsWith('/api/');
+  const userAgent = request.headers.get('user-agent') || '';
 
-  // 1. Geo-Blocking: Block China (CN) and Singapore (SG) across the entire site & API
-  const country = getRequestCountry(request.headers);
-  if (isBlockedCountry(country)) {
-    if (isApiRoute) {
-      return NextResponse.json(
-        { success: false, error: 'Access denied from your region.' },
-        { status: 403, headers: { 'Cache-Control': 'no-store' } }
-      );
-    }
-
-    return new NextResponse(BLOCKED_GEO_HTML, {
-      status: 403,
-      headers: {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Robots-Tag': 'noindex, nofollow',
-      },
-    });
-  }
-
-  // 2. Unwanted Robot / Scraper / Automated Client Blocking
-  const userAgent = request.headers.get('user-agent');
+  // 1. Unwanted Robot / Scraper / Automated Client Blocking
   if (isBlockedBotUserAgent(userAgent, isApiRoute)) {
     if (isApiRoute) {
       return NextResponse.json(
@@ -72,8 +53,37 @@ export function middleware(request: NextRequest) {
     });
   }
 
-  // 3. Enforce Same-Origin & Fetch Metadata on mutating API calls (blocks direct cross-site bot POSTs)
-  if (isApiRoute && request.method !== 'GET' && request.method !== 'HEAD') {
+  // 2. Strict Country Allowlist: ONLY allow USA (US) and Nepal (NP); block all other countries.
+  // Preserve verified search engine indexing (Googlebot, Bingbot, etc.) on public GET/HEAD pages only.
+  const country = getRequestCountry(request.headers);
+  const isSearchCrawlerPageRead =
+    !isApiRoute &&
+    (request.method === 'GET' || request.method === 'HEAD') &&
+    isAllowedSearchBot(userAgent);
+
+  if (
+    !isSearchCrawlerPageRead &&
+    isBlockedCountry(country, { strictMissingInProd: isApiRoute })
+  ) {
+    if (isApiRoute) {
+      return NextResponse.json(
+        { success: false, error: 'Access denied from your region.' },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    return new NextResponse(BLOCKED_GEO_HTML, {
+      status: 403,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Robots-Tag': 'noindex, nofollow',
+      },
+    });
+  }
+
+  // 3. Enforce Same-Origin & Fetch Metadata on ALL API routes (both token issuance & form POST)
+  if (isApiRoute) {
     if (!isValidSameOriginRequest(request.headers)) {
       return NextResponse.json(
         { success: false, error: 'Invalid request origin.' },

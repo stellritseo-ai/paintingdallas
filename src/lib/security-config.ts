@@ -1,10 +1,11 @@
 // Edge-safe security configuration shared between middleware and API routes.
 // Do NOT import Node.js-only modules (fs, crypto, nodemailer, etc.) in this file.
 
-export const DEFAULT_BLOCKED_COUNTRIES = ['CN', 'SG'] as const;
+// Strict country allowlist: ONLY United States (US) and Nepal (NP) are permitted.
+export const DEFAULT_ALLOWED_COUNTRIES = ['US', 'NP'] as const;
 
-export function getBlockedCountries(): Set<string> {
-  const configured = process.env.BLOCKED_COUNTRIES;
+export function getAllowedCountries(): Set<string> {
+  const configured = process.env.ALLOWED_COUNTRIES;
   if (configured && configured.trim().length > 0) {
     return new Set(
       configured
@@ -13,7 +14,7 @@ export function getBlockedCountries(): Set<string> {
         .filter((c) => /^[A-Z]{2}$/.test(c))
     );
   }
-  return new Set(DEFAULT_BLOCKED_COUNTRIES);
+  return new Set(DEFAULT_ALLOWED_COUNTRIES);
 }
 
 /**
@@ -41,9 +42,23 @@ export function getRequestCountry(headers: Headers): string | null {
   return null;
 }
 
-export function isBlockedCountry(country: string | null): boolean {
-  if (!country) return false;
-  return getBlockedCountries().has(country.trim().toUpperCase());
+/**
+ * Returns true if the request should be blocked based on the country allowlist.
+ * - Any detected country NOT in ALLOWED_COUNTRIES (US, NP) is ALWAYS blocked.
+ * - On Vercel production (`VERCEL=1`), missing/unknown country headers on API routes
+ *   are also blocked so requests cannot bypass geo filtering.
+ */
+export function isBlockedCountry(
+  country: string | null,
+  options?: { strictMissingInProd?: boolean }
+): boolean {
+  if (!country) {
+    if (options?.strictMissingInProd && process.env.VERCEL === '1') {
+      return true;
+    }
+    return false;
+  }
+  return !getAllowedCountries().has(country.trim().toUpperCase());
 }
 
 /**
@@ -65,7 +80,7 @@ export function getClientIp(headers: Headers): string {
   return 'unknown';
 }
 
-// Legitimate search engines and link-preview bots allowed for GET/HEAD page crawls
+// Legitimate search engines and link-preview bots allowed ONLY for GET/HEAD page crawls
 const ALLOWED_SEARCH_BOT_PATTERNS = [
   'googlebot',
   'google-inspectiontool',
@@ -86,7 +101,7 @@ const ALLOWED_SEARCH_BOT_PATTERNS = [
   'discordbot',
 ];
 
-// Unwanted crawlers, Chinese spiders, aggressive SEO scrapers, AI scrapers,
+// Unwanted crawlers, spam bots, aggressive SEO scrapers, AI scrapers,
 // headless automation frameworks, and security scanners.
 export const BLOCKED_BOT_PATTERNS = [
   // Chinese & regional spam/scraping crawlers
@@ -102,6 +117,7 @@ export const BLOCKED_BOT_PATTERNS = [
   'toutiaospider',
   'qwantify',
   'yandexbot',
+  'yandex',
   'mail.ru_bot',
   'seznambot',
 
@@ -129,6 +145,11 @@ export const BLOCKED_BOT_PATTERNS = [
   'turnitin',
   'ia_archiver',
   'spbot',
+  'petalbot',
+  'sogou',
+  'coccocbot',
+  'blekkobot',
+  'archive.org_bot',
 
   // AI training & data harvesting crawlers
   'gptbot',
@@ -155,6 +176,7 @@ export const BLOCKED_BOT_PATTERNS = [
   'ai2bot',
   'pangubot',
   'kangaroo bot',
+  'deepseekbot',
 
   // Automated HTTP libraries, headless browsers & vulnerability scanners
   'scrapy',
@@ -162,7 +184,12 @@ export const BLOCKED_BOT_PATTERNS = [
   'python-urllib',
   'python-httpx',
   'aiohttp',
+  'pycurl',
+  'mechanize',
+  'beautifulsoup',
   'go-http-client',
+  'fasthttp',
+  'colly',
   'curl/',
   'wget/',
   'libwww-perl',
@@ -172,11 +199,17 @@ export const BLOCKED_BOT_PATTERNS = [
   'okhttp',
   'axios/',
   'node-fetch',
+  'got/',
+  'superagent',
   'undici',
+  'guzzlehttp',
+  'php/',
+  'ruby',
   'postmanruntime',
   'insomnia',
   'httpie',
   'headlesschrome',
+  'headless',
   'phantomjs',
   'slimerjs',
   'puppeteer',
@@ -185,6 +218,9 @@ export const BLOCKED_BOT_PATTERNS = [
   'webdriver',
   'chromedriver',
   'geckodriver',
+  'cypress',
+  'electron',
+  'gsa-crawler',
   'sqlmap',
   'nikto',
   'nmap',
@@ -202,6 +238,7 @@ export const BLOCKED_BOT_PATTERNS = [
   'w3af',
   'zmeu',
   'morfeus',
+  'cfnetwork',
 ];
 
 export function isAllowedSearchBot(userAgent: string): boolean {
@@ -211,8 +248,8 @@ export function isAllowedSearchBot(userAgent: string): boolean {
 
 /**
  * Checks whether a User-Agent belongs to an unwanted bot or automated client.
- * On API routes (`strictApiMode = true`), search engine crawlers and empty/short
- * User-Agents are also rejected since bots should never submit forms.
+ * On API routes (`strictApiMode = true`), search engine crawlers, empty/short
+ * User-Agents, and non-browser User-Agents are also rejected.
  */
 export function isBlockedBotUserAgent(
   userAgent: string | null,
@@ -221,12 +258,16 @@ export function isBlockedBotUserAgent(
   const ua = (userAgent || '').trim();
 
   if (strictApiMode) {
-    if (!ua || ua.length < 12) return true;
+    if (!ua || ua.length < 20) return true;
     const lower = ua.toLowerCase();
-    // Search bots and generic "bot/crawler/spider" strings should never hit form APIs
+    // Real web browsers always identify with Mozilla/5.0 (or Opera/Edge/Safari/Firefox/Chrome)
+    if (!lower.includes('mozilla/5.0')) return true;
+    // Search bots and generic "bot/crawler/spider" strings must never hit form APIs
     if (
       isAllowedSearchBot(lower) ||
-      /\b(bot|crawler|spider|scraper|headless|httpclient)\b/i.test(lower)
+      /\b(bot|crawler|spider|scraper|headless|httpclient|fetch|curl|wget|python|node|go-http)\b/i.test(
+        lower
+      )
     ) {
       return true;
     }
@@ -259,7 +300,7 @@ export function isValidSameOriginRequest(headers: Headers): boolean {
 
   const sourceUrl = origin || referer;
   if (!sourceUrl) {
-    // Direct programmatic POSTs without Origin or Referer are rejected
+    // Direct programmatic requests without Origin or Referer are rejected
     return false;
   }
 

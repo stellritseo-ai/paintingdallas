@@ -101,7 +101,6 @@ async function sha256Hex(input: string): Promise<string> {
 async function solveProofOfWork(nonce: string, difficulty: number): Promise<number> {
   const prefix = '0'.repeat(Math.max(1, Math.min(difficulty, 5)));
   let counter = 0;
-  // Yield briefly every 500 iterations so the main thread stays responsive
   while (counter < 250_000) {
     const hex = await sha256Hex(`${nonce}:${counter}`);
     if (hex.startsWith(prefix)) {
@@ -119,28 +118,36 @@ interface ChallengeData {
   token: string;
   nonce: string;
   difficulty: number;
+  captchaImage: string;
 }
 
 export interface BotGuardPayload {
   botField: string;
   website: string;
+  companyWebsite: string;
   faxNumber: string;
   formToken: string;
   powSolution: string;
+  captchaAnswer: string;
   humanVerified: boolean;
 }
 
 export interface FormBotGuardState {
-  isVerified: boolean;
+  captchaImage: string | null;
+  captchaAnswer: string;
+  setCaptchaAnswer: (val: string) => void;
+  isReady: boolean;
   isVerifying: boolean;
   isLoadingToken: boolean;
   hasError: boolean;
   honeypotWebsite: string;
+  honeypotCompanyUrl: string;
   honeypotFax: string;
   setHoneypotWebsite: (val: string) => void;
+  setHoneypotCompanyUrl: (val: string) => void;
   setHoneypotFax: (val: string) => void;
-  checkboxRef: React.RefObject<HTMLInputElement | null>;
-  verifyHuman: (isTrustedEvent: boolean) => Promise<void>;
+  answerInputRef: React.RefObject<HTMLInputElement | null>;
+  ensurePowSolved: () => void;
   refreshChallenge: () => Promise<void>;
   getGuardPayload: () => BotGuardPayload;
   validateBeforeSubmit: (isEs?: boolean) => string | null;
@@ -148,18 +155,41 @@ export interface FormBotGuardState {
 
 export function useFormBotGuard(enabled = true): FormBotGuardState {
   const [challenge, setChallenge] = useState<ChallengeData | null>(null);
+  const [captchaAnswer, setCaptchaAnswerState] = useState('');
   const [powSolution, setPowSolution] = useState<string>('');
-  const [isVerified, setIsVerified] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [isLoadingToken, setIsLoadingToken] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [honeypotWebsite, setHoneypotWebsite] = useState('');
+  const [honeypotCompanyUrl, setHoneypotCompanyUrl] = useState('');
   const [honeypotFax, setHoneypotFax] = useState('');
 
-  const checkboxRef = useRef<HTMLInputElement | null>(null);
+  const answerInputRef = useRef<HTMLInputElement | null>(null);
+  const solvingNonceRef = useRef<string | null>(null);
+
+  const solveForChallenge = useCallback(async (active: ChallengeData) => {
+    if (solvingNonceRef.current === active.nonce) return;
+    solvingNonceRef.current = active.nonce;
+    setIsVerifying(true);
+    try {
+      const solution = await solveProofOfWork(active.nonce, active.difficulty);
+      if (solvingNonceRef.current === active.nonce) {
+        setPowSolution(String(solution));
+      }
+    } catch {
+      if (solvingNonceRef.current === active.nonce) {
+        setHasError(true);
+      }
+    } finally {
+      if (solvingNonceRef.current === active.nonce) {
+        setIsVerifying(false);
+      }
+    }
+  }, []);
 
   const refreshChallenge = useCallback(async () => {
-    setIsVerified(false);
+    solvingNonceRef.current = null;
+    setCaptchaAnswerState('');
     setPowSolution('');
     setHasError(false);
     setIsLoadingToken(true);
@@ -173,11 +203,12 @@ export function useFormBotGuard(enabled = true): FormBotGuardState {
         throw new Error('Could not initialize security check.');
       }
       const data = await res.json();
-      if (data?.success && data.token && data.nonce) {
+      if (data?.success && data.token && data.nonce && data.captchaImage) {
         setChallenge({
           token: data.token,
           nonce: data.nonce,
           difficulty: Number(data.difficulty) || 3,
+          captchaImage: data.captchaImage,
         });
       } else {
         throw new Error('Invalid security challenge.');
@@ -195,101 +226,89 @@ export function useFormBotGuard(enabled = true): FormBotGuardState {
     void refreshChallenge();
   }, [enabled, refreshChallenge]);
 
-  const verifyHuman = useCallback(
-    async (isTrustedEvent: boolean) => {
-      // Ignore synthetic script-triggered clicks
-      if (!isTrustedEvent) {
-        return;
-      }
+  const ensurePowSolved = useCallback(() => {
+    if (!challenge || powSolution) return;
+    void solveForChallenge(challenge);
+  }, [challenge, powSolution, solveForChallenge]);
 
-      if (isVerified || isVerifying) return;
-
-      let activeChallenge = challenge;
-      if (!activeChallenge) {
-        setIsLoadingToken(true);
-        try {
-          const res = await fetch('/api/form-token', {
-            method: 'GET',
-            cache: 'no-store',
-            credentials: 'same-origin',
-          });
-          const data = await res.json();
-          if (res.ok && data?.success && data.token && data.nonce) {
-            activeChallenge = {
-              token: data.token,
-              nonce: data.nonce,
-              difficulty: Number(data.difficulty) || 3,
-            };
-            setChallenge(activeChallenge);
-          }
-        } catch {
-          setHasError(true);
-          setIsLoadingToken(false);
-          return;
-        }
-        setIsLoadingToken(false);
-      }
-
-      if (!activeChallenge) {
-        setHasError(true);
-        return;
-      }
-
-      setIsVerifying(true);
-      setHasError(false);
-      try {
-        const solution = await solveProofOfWork(
-          activeChallenge.nonce,
-          activeChallenge.difficulty
-        );
-        setPowSolution(String(solution));
-        setIsVerified(true);
-      } catch {
-        setHasError(true);
-        setIsVerified(false);
-      } finally {
-        setIsVerifying(false);
+  const setCaptchaAnswer = useCallback(
+    (raw: string) => {
+      // Allow digits only (max 2 digits since sums are 2..18)
+      const digitsOnly = raw.replace(/\D/g, '').slice(0, 2);
+      setCaptchaAnswerState(digitsOnly);
+      if (challenge && !powSolution) {
+        void solveForChallenge(challenge);
       }
     },
-    [challenge, isVerified, isVerifying]
+    [challenge, powSolution, solveForChallenge]
   );
+
+  const isAnswerFilled = /^\d{1,2}$/.test(captchaAnswer.trim());
+  const isReady = Boolean(challenge?.token && powSolution && isAnswerFilled);
 
   const getGuardPayload = useCallback(
     (): BotGuardPayload => ({
-      botField: honeypotWebsite || honeypotFax,
+      botField: honeypotWebsite || honeypotCompanyUrl || honeypotFax,
       website: honeypotWebsite,
+      companyWebsite: honeypotCompanyUrl,
       faxNumber: honeypotFax,
       formToken: challenge?.token || '',
       powSolution,
-      humanVerified: isVerified,
+      captchaAnswer: captchaAnswer.trim(),
+      humanVerified: isReady,
     }),
-    [challenge, honeypotFax, honeypotWebsite, isVerified, powSolution]
+    [
+      captchaAnswer,
+      challenge,
+      honeypotCompanyUrl,
+      honeypotFax,
+      honeypotWebsite,
+      isReady,
+      powSolution,
+    ]
   );
 
   const validateBeforeSubmit = useCallback(
     (isEs = false): string | null => {
-      if (!isVerified || !challenge?.token || !powSolution) {
-        checkboxRef.current?.focus();
+      if (!challenge?.token) {
+        void refreshChallenge();
         return isEs
-          ? 'Por favor marque la casilla de verificación humana ("No soy un robot") antes de enviar.'
-          : 'Please check the human verification box ("I am not a robot") before submitting.';
+          ? 'La verificación de seguridad se está recargando. Intente de nuevo en un momento.'
+          : 'Security verification is reloading. Please try again in a moment.';
+      }
+      if (!/^\d{1,2}$/.test(captchaAnswer.trim())) {
+        answerInputRef.current?.focus();
+        return isEs
+          ? 'Por favor resuelva la suma matemática de verificación antes de enviar.'
+          : 'Please solve the math sum verification (e.g. 2 + 2 = 4) before submitting.';
+      }
+      if (!powSolution) {
+        void solveForChallenge(challenge);
+        return isEs
+          ? 'Completando verificación de seguridad. Pulse enviar de nuevo.'
+          : 'Completing security verification. Please click submit again.';
       }
       return null;
     },
-    [challenge, isVerified, powSolution]
+    [captchaAnswer, challenge, powSolution, refreshChallenge, solveForChallenge]
   );
 
   return {
-    isVerified,
+    captchaImage: challenge?.captchaImage || null,
+    captchaAnswer,
+    setCaptchaAnswer,
+    isReady,
     isVerifying,
     isLoadingToken,
     hasError,
     honeypotWebsite,
+    honeypotCompanyUrl,
     honeypotFax,
     setHoneypotWebsite,
+    setHoneypotCompanyUrl,
     setHoneypotFax,
-    checkboxRef,
-    verifyHuman,
+    answerInputRef,
+    ensurePowSolved,
     refreshChallenge,
     getGuardPayload,
     validateBeforeSubmit,
@@ -307,9 +326,10 @@ export const FormBotGuard: React.FC<FormBotGuardProps> = ({
   isEs = false,
   compact = false,
 }) => {
-  const checkboxId = useId();
+  const answerId = useId();
   const statusId = useId();
   const hpWebsiteId = useId();
+  const hpCompanyUrlId = useId();
   const hpFaxId = useId();
 
   return (
@@ -338,6 +358,16 @@ export const FormBotGuard: React.FC<FormBotGuardProps> = ({
           value={guard.honeypotWebsite}
           onChange={(e) => guard.setHoneypotWebsite(e.target.value)}
         />
+        <label htmlFor={hpCompanyUrlId}>Company URL</label>
+        <input
+          id={hpCompanyUrlId}
+          type="text"
+          name="companyWebsite"
+          tabIndex={-1}
+          autoComplete="new-password"
+          value={guard.honeypotCompanyUrl}
+          onChange={(e) => guard.setHoneypotCompanyUrl(e.target.value)}
+        />
         <label htmlFor={hpFaxId}>Fax Number</label>
         <input
           id={hpFaxId}
@@ -350,94 +380,128 @@ export const FormBotGuard: React.FC<FormBotGuardProps> = ({
         />
       </div>
 
-      {/* Accessible Human Verification Widget */}
+      {/* Accessible Vector-SVG Math Sum CAPTCHA Widget */}
       <div
         className={`rounded-xl border transition-all ${
-          guard.isVerified
-            ? 'border-emerald-300 bg-emerald-50/70'
+          guard.isReady
+            ? 'border-emerald-300 bg-emerald-50/60'
             : guard.hasError
             ? 'border-red-300 bg-red-50/70'
             : 'border-slate-200 bg-slate-50/80 hover:border-[#062F57]/40'
-        } ${compact ? 'px-3.5 py-2.5' : 'px-4 py-3'}`}
+        } ${compact ? 'p-3' : 'p-4'}`}
       >
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center justify-between gap-2 mb-2.5">
           <label
-            htmlFor={checkboxId}
-            className="flex items-center gap-3 cursor-pointer select-none min-h-[36px] flex-1"
+            htmlFor={answerId}
+            className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-[#062F57]"
           >
-            <input
-              ref={guard.checkboxRef}
-              id={checkboxId}
-              type="checkbox"
-              checked={guard.isVerified}
-              disabled={guard.isVerifying || guard.isVerified}
-              aria-describedby={statusId}
-              onChange={(e) => {
-                if (e.target.checked) {
-                  void guard.verifyHuman(e.nativeEvent.isTrusted);
-                }
-              }}
-              className="h-5 w-5 rounded border-slate-300 text-[#062F57] accent-[#062F57] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#062F57] cursor-pointer disabled:cursor-default shrink-0"
-            />
-            <span className="flex flex-col">
-              <span className="text-xs font-bold text-[#0F172A] leading-tight">
-                {guard.isVerifying
-                  ? isEs
-                    ? 'Verificando...'
-                    : 'Verifying...'
-                  : guard.isVerified
-                  ? isEs
-                    ? 'Verificado — No soy un robot'
-                    : 'Verified — I am not a robot'
-                  : isEs
-                  ? 'No soy un robot (Verificación humana) *'
-                  : 'I am not a robot (Human verification) *'}
-              </span>
-              <span
-                id={statusId}
-                aria-live="polite"
-                className={`text-[10px] font-medium mt-0.5 ${
-                  guard.isVerified
-                    ? 'text-emerald-700'
-                    : guard.hasError
-                    ? 'text-red-600'
-                    : 'text-slate-500'
-                }`}
-              >
-                {guard.hasError
-                  ? isEs
-                    ? 'No se pudo cargar la verificación. Pulse reintentar.'
-                    : 'Verification could not initialize. Click retry.'
-                  : guard.isVerified
-                  ? isEs
-                    ? 'Protección anti-spam confirmada'
-                    : 'Anti-spam protection confirmed'
-                  : isEs
-                  ? 'Protege este formulario contra envíos automáticos'
-                  : 'Protects this form against automated spam bots'}
-              </span>
+            <ShieldCheck className="size-4 text-[#EF3340] shrink-0" aria-hidden="true" />
+            <span>
+              {isEs
+                ? 'Verificación Humana — Resuelva la Suma *'
+                : 'Human Verification — Solve the Sum *'}
             </span>
           </label>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {guard.isVerifying || guard.isLoadingToken ? (
+          <button
+            type="button"
+            onClick={() => void guard.refreshChallenge()}
+            disabled={guard.isLoadingToken}
+            aria-label={isEs ? 'Cargar nueva suma' : 'Load new math problem'}
+            title={isEs ? 'Nueva suma' : 'New math problem'}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold uppercase tracking-wider text-slate-600 hover:text-[#062F57] hover:border-[#062F57]/40 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`size-3 ${guard.isLoadingToken ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{isEs ? 'Cambiar' : 'New'}</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Server-rendered Vector SVG Math Challenge */}
+          <div className="h-[46px] min-w-[164px] rounded-lg border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0">
+            {guard.isLoadingToken ? (
               <Loader2 className="size-5 text-[#062F57] animate-spin" aria-hidden="true" />
-            ) : guard.isVerified ? (
-              <CheckCircle2 className="size-5 text-emerald-600" aria-hidden="true" />
-            ) : guard.hasError ? (
-              <button
-                type="button"
-                onClick={() => void guard.refreshChallenge()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-red-200 text-[10px] font-bold uppercase tracking-wider text-red-700 hover:bg-red-50 cursor-pointer"
-              >
-                <RefreshCw className="size-3" />
-                {isEs ? 'Reintentar' : 'Retry'}
-              </button>
+            ) : guard.captchaImage ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={guard.captchaImage}
+                alt={
+                  isEs
+                    ? 'Imagen de suma matemática de seguridad'
+                    : 'Security math addition problem image'
+                }
+                width={164}
+                height={46}
+                draggable={false}
+                className="block h-[46px] w-[164px] select-none pointer-events-none"
+              />
             ) : (
-              <ShieldCheck className="size-5 text-[#062F57]/70" aria-hidden="true" />
+              <span className="text-[11px] font-semibold text-red-600 px-3">
+                {isEs ? 'Error al cargar' : 'Failed to load'}
+              </span>
             )}
           </div>
+
+          {/* Numeric Answer Input */}
+          <div className="flex items-center gap-2 flex-1 min-w-[120px]">
+            <input
+              ref={guard.answerInputRef}
+              id={answerId}
+              type="text"
+              name="captchaAnswer"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              maxLength={2}
+              required
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              enterKeyHint="done"
+              aria-describedby={statusId}
+              placeholder={isEs ? 'Suma' : 'Answer'}
+              value={guard.captchaAnswer}
+              onFocus={() => guard.ensurePowSolved()}
+              onChange={(e) => guard.setCaptchaAnswer(e.target.value)}
+              className="w-24 sm:w-28 h-[46px] px-3 rounded-xl border border-slate-300 bg-white text-center font-mono text-base font-extrabold text-[#0F172A] placeholder:text-xs placeholder:font-sans placeholder:font-semibold placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#062F57] focus:border-[#062F57] transition-all"
+            />
+
+            <div className="shrink-0">
+              {guard.isVerifying ? (
+                <Loader2 className="size-5 text-[#062F57] animate-spin" aria-hidden="true" />
+              ) : guard.isReady ? (
+                <CheckCircle2 className="size-5 text-emerald-600" aria-hidden="true" />
+              ) : null}
+            </div>
+          </div>
         </div>
+
+        <p
+          id={statusId}
+          aria-live="polite"
+          className={`text-[11px] font-medium mt-2 ${
+            guard.hasError
+              ? 'text-red-600'
+              : guard.isReady
+              ? 'text-emerald-700'
+              : 'text-slate-500'
+          }`}
+        >
+          {guard.hasError
+            ? isEs
+              ? 'No se pudo cargar la suma. Pulse "Cambiar" para reintentar.'
+              : 'Could not load the math check. Click "New" to retry.'
+            : guard.isReady
+            ? isEs
+              ? 'Verificación lista — puede enviar su solicitud.'
+              : 'Verification ready — you can submit your request.'
+            : isEs
+            ? 'Escriba el resultado de la suma (ej. 2 + 2 = 4) para bloquear robots.'
+            : 'Type the sum shown above (e.g. 2 + 2 = 4) to block automated bots.'}
+        </p>
       </div>
     </>
   );

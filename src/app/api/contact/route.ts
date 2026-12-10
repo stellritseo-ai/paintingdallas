@@ -3,6 +3,7 @@ import { sendLeadNotification } from '@/lib/email';
 import {
   checkRateLimit,
   type ContactSubmissionBody,
+  FORM_GUARD_COOKIE_NAME,
   validateContactSubmission,
   verifyFormChallenge,
 } from '@/lib/anti-bot';
@@ -21,16 +22,16 @@ const SILENT_SUCCESS_RESPONSE = {
 
 export async function POST(request: NextRequest) {
   try {
-    // 1. Defense-in-depth Geo-Blocking (China CN, Singapore SG)
+    // 1. Strict Country Allowlist: ONLY USA (US) and Nepal (NP) allowed
     const country = getRequestCountry(request.headers);
-    if (isBlockedCountry(country)) {
+    if (isBlockedCountry(country, { strictMissingInProd: true })) {
       return NextResponse.json(
         { success: false, error: 'Access denied from your region.' },
         { status: 403 }
       );
     }
 
-    // 2. Defense-in-depth Bot User-Agent & Same-Origin Verification
+    // 2. Bot User-Agent & Same-Origin Verification
     const userAgent = request.headers.get('user-agent') || '';
     if (isBlockedBotUserAgent(userAgent, true) || !isValidSameOriginRequest(request.headers)) {
       return NextResponse.json(
@@ -82,8 +83,19 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 5. Verify HMAC-signed Form Token, Minimum Elapsed Time, Replay Protection & SHA-256 PoW
-    const challengeResult = verifyFormChallenge(body.formToken, body.powSolution, userAgent);
+    // 5. Verify HMAC Token, HttpOnly Cookie, IP/UA Binding, Timing, Math CAPTCHA & SHA-256 PoW
+    const clientIp = getClientIp(request.headers);
+    const cookieValue = request.cookies.get(FORM_GUARD_COOKIE_NAME)?.value;
+
+    const challengeResult = verifyFormChallenge({
+      token: body.formToken,
+      powSolution: body.powSolution,
+      captchaAnswer: body.captchaAnswer,
+      userAgent,
+      clientIp,
+      cookieValue,
+    });
+
     if (!challengeResult.valid) {
       if (challengeResult.silentDrop) {
         console.warn('[anti-bot] Silently dropped too-fast submission', {
@@ -95,16 +107,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           success: false,
+          refreshRequired: Boolean(challengeResult.refreshRequired),
           error:
             challengeResult.reason ||
-            'Please complete the human verification check and try again.',
+            'Please solve the math verification question and try again.',
         },
-        { status: 400 }
+        { status: challengeResult.statusCode || 400 }
       );
     }
 
     // 6. Rate Limiting (per IP and per Email)
-    const clientIp = getClientIp(request.headers);
     const rateLimit = checkRateLimit(clientIp, body.email || '');
     if (!rateLimit.allowed) {
       return NextResponse.json(
